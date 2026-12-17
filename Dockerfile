@@ -24,6 +24,7 @@ RUN apt-get update && apt-get install -y \
     libxrandr2 \
     xdg-utils \
     apt-transport-https \
+    tini \
     xvfb \
     && rm -rf /var/lib/apt/lists/*
 
@@ -54,4 +55,5 @@ RUN pnpm run build
 EXPOSE 8080
 ENV NODE_ENV=production
 
-CMD ["pnpm", "run", "start"]
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "dist/index.js"]

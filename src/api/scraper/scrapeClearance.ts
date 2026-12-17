@@ -9,7 +9,7 @@ import { logger } from "@/server";
 import type { Request, Response } from "express";
 import type pino from "pino";
 import { connect, type PageWithCursor } from "puppeteer-real-browser";
-import type { Browser } from "rebrowser-puppeteer-core";
+type ConnectedBrowser = Awaited<ReturnType<typeof connect>>["browser"];
 import { z } from "zod";
 
 const ProxySchema = z.object({
@@ -21,9 +21,12 @@ const ProxySchema = z.object({
 
 const PostRequestDataSchema = z.record(z.unknown());
 
+const DEFAULT_TIMEOUT_MS = 60_000;
+const MAX_TIMEOUT_MS = 300_000;
+
 export const ScrapeClearanceRequestSchema = z.object({
     url: z.string(),
-    timeout: z.number(),
+    timeout: z.number().positive().max(MAX_TIMEOUT_MS).optional().default(DEFAULT_TIMEOUT_MS),
     proxy: ProxySchema.optional(),
     method: z.enum(["GET", "POST"]).optional().default("GET"),
     data: PostRequestDataSchema.optional(),
@@ -36,12 +39,41 @@ interface TypedRequest extends Request {
 }
 
 export async function scrapeClearance(req: TypedRequest, res: Response) {
-    let browserLogger = logger.child({ endpoint: "scrapeClearance" });
-    let browser;
-    let page;
+    const browserLogger = logger.child({ endpoint: "scrapeClearance" });
+    let browser: ConnectedBrowser | undefined;
+    let page: PageWithCursor | undefined;
+    let cleanupPromise: Promise<void> | null = null;
+
+    const abortController = new AbortController();
+    const { signal } = abortController;
+
+    const cleanupBrowser = () => {
+        if (!cleanupPromise) {
+            cleanupPromise = closePageAndBrowser(page, browser, browserLogger);
+        }
+        return cleanupPromise;
+    };
+
+    const onClientClose = () => {
+        if (!res.writableEnded && !signal.aborted) {
+            browserLogger.info("Client disconnected, aborting scrape");
+            abortController.abort();
+            if (page || browser) {
+                void cleanupBrowser();
+            }
+        }
+    };
+
+    res.on("close", onClientClose);
 
     try {
         const data = ScrapeClearanceRequestSchema.parse(req.body);
+
+        if (res.closed && !res.writableEnded) {
+            browserLogger.info("Client already disconnected before starting browser");
+            abortController.abort();
+            return;
+        }
 
         browserLogger.info("Starting browser");
 
@@ -61,20 +93,35 @@ export async function scrapeClearance(req: TypedRequest, res: Response) {
 
         const connection = await connect(connectOptions);
 
-        browser = connection.browser;
-        page = connection.page;
+        const connectedBrowser = connection.browser;
+        const connectedPage = connection.page;
+        browser = connectedBrowser;
+        page = connectedPage;
 
-        page.setDefaultTimeout(data.timeout ?? 60_000);
+        if (signal.aborted) {
+            return;
+        }
 
+        connectedPage.setDefaultTimeout(data.timeout);
+        connectedPage.setDefaultNavigationTimeout(data.timeout);
+
+        let initialResponse = null;
         if (data.method === "GET") {
-            await page.goto(data.url, { waitUntil: "networkidle2" });
+            initialResponse = await connectedPage.goto(data.url, { waitUntil: "networkidle2" });
         } else if (data.method === "POST") {
-            await sendPostRequest(page, data);
+            await sendPostRequest(connectedPage, data);
+        }
+
+        if (signal.aborted) {
+            return;
         }
 
         browserLogger.info(`Navigated to ${data.url} using ${data.method} method`);
 
-        if (await isBlocked(page)) {
+        if (await isBlocked(connectedPage)) {
+            if (signal.aborted) {
+                return;
+            }
             browserLogger.info(
                 "You were blocked by Cloudflare, this is likely because your IP address is blacklisted or your proxy is unreliable"
             );
@@ -84,12 +131,41 @@ export async function scrapeClearance(req: TypedRequest, res: Response) {
             );
         }
 
-        const session = await getClearance(page, browser, data, browserLogger);
+        if (signal.aborted) {
+            return;
+        }
+
+        let session;
+        const pageTitle = await connectedPage.title().catch(() => "");
+        if (
+            initialResponse &&
+            [200, 302].includes(initialResponse.status()) &&
+            !pageTitle.includes("Just a moment")
+        ) {
+            browserLogger.info("No Cloudflare challenge detected on initial navigation");
+            const cookies = await connectedBrowser.cookies();
+            const headers = sanitizeRequestHeaders(initialResponse.request().headers());
+            session = { cookies, headers };
+        } else {
+            session = await getClearance(connectedPage, connectedBrowser, data, browserLogger, signal);
+        }
+
+        if (signal.aborted) {
+            return;
+        }
 
         browserLogger.info("Successfully obtained clearance");
 
         return handleSuccessResponse(session, res);
     } catch (error) {
+        if (signal.aborted || res.writableEnded || res.headersSent) {
+            browserLogger.info(
+                { msg: error instanceof Error ? error.message : String(error) },
+                "Scrape aborted or response already closed"
+            );
+            return;
+        }
+
         const errorData: Record<string, unknown> = {};
 
         if (error instanceof Error) {
@@ -111,49 +187,91 @@ export async function scrapeClearance(req: TypedRequest, res: Response) {
         const errorMessage: string = error instanceof Error ? error.message : "Unknown error";
         return handleFailureResponse(ErrorResponse.create("error", errorMessage), res);
     } finally {
-        await closePageAndBrowser(page, browser, browserLogger);
+        res.off("close", onClientClose);
+        await cleanupBrowser();
     }
+}
+
+function sanitizeRequestHeaders(headers: Record<string, string>) {
+    const sanitized = { ...headers };
+    delete sanitized["content-type"];
+    delete sanitized["accept-encoding"];
+    delete sanitized["accept"];
+    delete sanitized["content-length"];
+    return sanitized;
 }
 
 async function getClearance(
     page: PageWithCursor,
-    browser: Browser,
+    browser: ConnectedBrowser,
     data: ScrapeClearanceData,
-    logger: pino.Logger
+    logger: pino.Logger,
+    signal: AbortSignal
 ) {
+    if (signal.aborted) {
+        throw new Error("Client disconnected");
+    }
+
     logger.info("Waiting for Cloudflare challenge to complete");
 
     let isResolved = false;
 
-    return new Promise(async (resolve, reject) => {
-        await page.setRequestInterception(true);
-        page.on("request", async (request) => request.continue());
-        page.on("response", async (res) => {
-            try {
-                if (
-                    [200, 302].includes(res.status()) &&
-                    [data.url, data.url + "/"].includes(res.url())
-                ) {
-                    await page
-                        .waitForNavigation({ waitUntil: "load", timeout: 10000 })
-                        .catch(() => {});
-                    const cookies = await browser.cookies();
-                    let headers = res.request().headers();
-                    delete headers["content-type"];
-                    delete headers["accept-encoding"];
-                    delete headers["accept"];
-                    delete headers["content-length"];
-                    isResolved = true;
-                    clearInterval(cl);
-                    resolve({ cookies, headers });
-                }
-            } catch (e) {}
-        });
+    return new Promise((resolve, reject) => {
+        let cl: ReturnType<typeof setTimeout>;
 
-        const cl = setTimeout(async () => {
+        const cleanup = () => {
+            clearTimeout(cl);
+            signal.removeEventListener("abort", onAbort);
+        };
+
+        const onAbort = () => {
             if (!isResolved) {
+                isResolved = true;
+                cleanup();
+                reject(new Error("Client disconnected"));
+            }
+        };
+
+        signal.addEventListener("abort", onAbort, { once: true });
+
+        cl = setTimeout(() => {
+            if (!isResolved) {
+                isResolved = true;
+                cleanup();
                 reject("Timeout Error");
             }
-        }, data.timeout || 60000);
+        }, data.timeout);
+
+        page.setRequestInterception(true)
+            .then(() => {
+                if (isResolved) return;
+                page.on("request", async (request) => request.continue());
+                page.on("response", async (res) => {
+                    try {
+                        if (
+                            !isResolved &&
+                            [200, 302].includes(res.status()) &&
+                            [data.url, `${data.url}/`].includes(res.url())
+                        ) {
+                            await page
+                                .waitForNavigation({ waitUntil: "load", timeout: 10000 })
+                                .catch(() => {});
+                            if (isResolved) return;
+                            const cookies = await browser.cookies();
+                            const headers = sanitizeRequestHeaders(res.request().headers());
+                            isResolved = true;
+                            cleanup();
+                            resolve({ cookies, headers });
+                        }
+                    } catch (e) {}
+                });
+            })
+            .catch((err) => {
+                if (!isResolved) {
+                    isResolved = true;
+                    cleanup();
+                    reject(err);
+                }
+            });
     });
 }

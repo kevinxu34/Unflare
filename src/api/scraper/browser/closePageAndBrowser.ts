@@ -13,7 +13,7 @@ export default async function closePageAndBrowser(
             logger.error("Error closing page:", error);
         }
     }
-    if (browser && browser.connected) {
+    if (browser?.connected) {
         try {
             await browser.close();
         } catch (error: unknown) {

@@ -1,5 +1,6 @@
 services:
   unflare:
     image: ghcr.io/iamyegor/unflare
+    init: true
     ports:
       - "5002:5002"
