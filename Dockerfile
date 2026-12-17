@@ -47,7 +47,7 @@ WORKDIR /usr/src/app
 COPY package*.json ./
 COPY . .
 
-RUN pnpm install --frozen-lockfile
+RUN pnpm install --frozen-lockfile --ignore-scripts
 
 # Copy remaining application code and build
 RUN pnpm run build
