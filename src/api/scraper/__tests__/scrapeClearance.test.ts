@@ -95,19 +95,14 @@ function createMockBrowser() {
 }
 
 describe("ScrapeClearanceRequestSchema", () => {
-    it("rejects timeout 0, negative timeout, and timeout > 300_000, and defaults omitted timeout to 60_000", () => {
+    it("rejects timeout 0 and negative timeout, accepts large positive timeouts, and defaults omitted timeout to 60_000", () => {
         expect(ScrapeClearanceRequestSchema.safeParse({ url: "https://example.com", timeout: 0 }).success).toBe(false);
         expect(ScrapeClearanceRequestSchema.safeParse({ url: "https://example.com", timeout: -100 }).success).toBe(false);
-        expect(ScrapeClearanceRequestSchema.safeParse({ url: "https://example.com", timeout: 300_001 }).success).toBe(false);
+        expect(ScrapeClearanceRequestSchema.safeParse({ url: "https://example.com", timeout: 300_001 }).success).toBe(true);
+        expect(ScrapeClearanceRequestSchema.safeParse({ url: "https://example.com", timeout: 600_000 }).success).toBe(true);
 
         const defaulted = ScrapeClearanceRequestSchema.parse({ url: "https://example.com" });
         expect(defaulted.timeout).toBe(60_000);
-
-        const validMax = ScrapeClearanceRequestSchema.safeParse({
-            url: "https://example.com",
-            timeout: 300_000,
-        });
-        expect(validMax.success).toBe(true);
     });
 });
 

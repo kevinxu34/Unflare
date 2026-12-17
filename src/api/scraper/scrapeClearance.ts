@@ -22,11 +22,10 @@ const ProxySchema = z.object({
 const PostRequestDataSchema = z.record(z.unknown());
 
 const DEFAULT_TIMEOUT_MS = 60_000;
-const MAX_TIMEOUT_MS = 300_000;
 
 export const ScrapeClearanceRequestSchema = z.object({
     url: z.string(),
-    timeout: z.number().positive().max(MAX_TIMEOUT_MS).optional().default(DEFAULT_TIMEOUT_MS),
+    timeout: z.number().positive().optional().default(DEFAULT_TIMEOUT_MS),
     proxy: ProxySchema.optional(),
     method: z.enum(["GET", "POST"]).optional().default("GET"),
     data: PostRequestDataSchema.optional(),
