@@ -66,10 +66,5 @@
         "splitting": false,
         "sourcemap": true,
         "clean": true
-    },
-    "pnpm": {
-        "overrides": {
-            "rebrowser-puppeteer-core": "^25.16.0"
-        }
     }
 }

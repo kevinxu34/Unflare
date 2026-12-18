@@ -1,0 +1,2 @@
+overrides:
+  rebrowser-puppeteer-core: ^25.16.0
