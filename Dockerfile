@@ -55,5 +55,5 @@ RUN pnpm run build
 EXPOSE 8080
 ENV NODE_ENV=production
 
-ENTRYPOINT ["/usr/bin/tini", "--"]
+ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
 CMD ["node", "dist/index.js"]
