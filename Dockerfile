@@ -54,6 +54,7 @@ RUN pnpm run build
 
 EXPOSE 8080
 ENV NODE_ENV=production
+ENV REBROWSER_PATCHES_RUNTIME_FIX_MODE=alwaysIsolated
 
 ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
 CMD ["node", "dist/index.js"]

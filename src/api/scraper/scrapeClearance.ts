@@ -146,7 +146,14 @@ export async function scrapeClearance(req: TypedRequest, res: Response) {
             const headers = sanitizeRequestHeaders(initialResponse.request().headers());
             session = { cookies, headers };
         } else {
-            session = await getClearance(connectedPage, connectedBrowser, data, browserLogger, signal);
+            session = await getClearance(
+                connectedPage,
+                connectedBrowser,
+                data,
+                browserLogger,
+                signal,
+                initialResponse ? sanitizeRequestHeaders(initialResponse.request().headers()) : {}
+            );
         }
 
         if (signal.aborted) {
@@ -205,7 +212,8 @@ async function getClearance(
     browser: ConnectedBrowser,
     data: ScrapeClearanceData,
     logger: pino.Logger,
-    signal: AbortSignal
+    signal: AbortSignal,
+    initialHeaders: Record<string, string>
 ) {
     if (signal.aborted) {
         throw new Error("Client disconnected");
@@ -217,10 +225,44 @@ async function getClearance(
 
     return new Promise((resolve, reject) => {
         let cl: ReturnType<typeof setTimeout>;
+        let poll: ReturnType<typeof setInterval>;
+        let lastHeaders: Record<string, string> = initialHeaders;
+
+        const target = new URL(data.url);
+
+        const isTargetResponse = (url: string) => {
+            try {
+                const responseUrl = new URL(url);
+                return (
+                    responseUrl.origin === target.origin &&
+                    responseUrl.pathname === target.pathname
+                );
+            } catch {
+                return false;
+            }
+        };
+
+        const hasClearanceCookie = async () => {
+            const cookies = await browser.cookies();
+            return cookies.some((cookie) => cookie.name === "cf_clearance");
+        };
 
         const cleanup = () => {
             clearTimeout(cl);
+            clearInterval(poll);
             signal.removeEventListener("abort", onAbort);
+        };
+
+        const finishIfCleared = async () => {
+            if (isResolved || !(await hasClearanceCookie())) return;
+            if (isResolved) return;
+
+            isResolved = true;
+            cleanup();
+            resolve({
+                cookies: await browser.cookies(),
+                headers: lastHeaders,
+            });
         };
 
         const onAbort = () => {
@@ -241,6 +283,10 @@ async function getClearance(
             }
         }, data.timeout);
 
+        poll = setInterval(() => {
+            void finishIfCleared().catch(() => {});
+        }, 250);
+
         page.setRequestInterception(true)
             .then(() => {
                 if (isResolved) return;
@@ -250,17 +296,10 @@ async function getClearance(
                         if (
                             !isResolved &&
                             [200, 302].includes(res.status()) &&
-                            [data.url, `${data.url}/`].includes(res.url())
+                            isTargetResponse(res.url())
                         ) {
-                            await page
-                                .waitForNavigation({ waitUntil: "load", timeout: 10000 })
-                                .catch(() => {});
-                            if (isResolved) return;
-                            const cookies = await browser.cookies();
-                            const headers = sanitizeRequestHeaders(res.request().headers());
-                            isResolved = true;
-                            cleanup();
-                            resolve({ cookies, headers });
+                            lastHeaders = sanitizeRequestHeaders(res.request().headers());
+                            await finishIfCleared();
                         }
                     } catch (e) {}
                 });
